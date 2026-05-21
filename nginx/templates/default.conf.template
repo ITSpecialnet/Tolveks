@@ -1,0 +1,130 @@
+# =============================================================================
+# Толвекс — конфиг nginx (только HTTP).
+# =============================================================================
+# Принимает plain HTTP на порту 80 и проксирует два домена:
+#   ${API_DOMAIN_NAME}    -> tolvex.server.api:3000
+#   ${ADMIN_DOMAIN_NAME}  -> tolvex.web.admin:8080
+#
+# TLS здесь намеренно не настраивается. В проде перед этим контейнером
+# должен стоять внешний reverse-proxy с TLS-терминацией (Caddy, nginx,
+# CloudFlare, cloud LB, Traefik и т.п.). Подробнее — в ../README.md,
+# раздел «TLS / HTTPS».
+#
+# Все ${...} подставляются нашим entrypoint.sh через envsubst. nginx-овские
+# переменные ($host, $remote_addr, $http_upgrade, $scheme и т.п.) не трогаем.
+# =============================================================================
+
+server_tokens off;
+
+gzip on;
+gzip_vary on;
+gzip_min_length 1024;
+gzip_proxied any;
+gzip_comp_level 5;
+gzip_types
+    application/json
+    application/javascript
+    application/wasm
+    application/xml
+    text/css
+    text/plain
+    text/xml
+    image/svg+xml;
+
+upstream tolvex_api    { server tolvex.server.api:3000; }
+upstream tolvex_admin  { server tolvex.web.admin:8080; }
+
+# -----------------------------------------------------------------------------
+# Пробрасывание X-Forwarded-Proto.
+# Если перед нами стоит внешний reverse-proxy и он терминирует TLS, он
+# выставит X-Forwarded-Proto: https. Это значение нужно сохранить и
+# передать дальше в backend, иначе API будет строить http:// ссылки
+# (на медиа, редиректы и т.п.) при том, что снаружи у клиента HTTPS.
+# Если заголовка нет (прямой HTTP-хит, без фронтового прокси) — берём
+# $scheme текущего соединения.
+# -----------------------------------------------------------------------------
+map $http_x_forwarded_proto $forwarded_proto {
+    default    $scheme;
+    "~*^https" https;
+    "~*^http"  http;
+}
+
+# -----------------------------------------------------------------------------
+# API
+# -----------------------------------------------------------------------------
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${API_DOMAIN_NAME};
+
+    add_header X-Content-Type-Options "nosniff"                          always;
+    add_header Referrer-Policy        "strict-origin-when-cross-origin"  always;
+
+    client_max_body_size  ${NGINX_CLIENT_MAX_BODY_SIZE};
+    proxy_connect_timeout 30s;
+    proxy_send_timeout    ${NGINX_PROXY_READ_TIMEOUT};
+    proxy_read_timeout    ${NGINX_PROXY_READ_TIMEOUT};
+
+    # Загрузка медиа — большие файлы. Без буферизации запроса nginx не
+    # пишет тело на диск, а сразу стримит в Kestrel — экономит I/O и
+    # позволяет грузить файлы больше доступного места в /var/cache/nginx.
+    location /api/media/ {
+        proxy_pass http://tolvex_api;
+        proxy_http_version 1.1;
+        proxy_request_buffering off;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host  $host;
+    }
+
+    location / {
+        proxy_pass http://tolvex_api;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host  $host;
+
+        # WebSocket / SignalR — на случай если API его использует.
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        "upgrade";
+    }
+}
+
+# -----------------------------------------------------------------------------
+# Web Admin
+# -----------------------------------------------------------------------------
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${ADMIN_DOMAIN_NAME};
+
+    add_header X-Content-Type-Options "nosniff"                          always;
+    add_header X-Frame-Options        "SAMEORIGIN"                       always;
+    add_header Referrer-Policy        "strict-origin-when-cross-origin"  always;
+    add_header Permissions-Policy     "geolocation=(), microphone=(), camera=()" always;
+
+    client_max_body_size  ${NGINX_CLIENT_MAX_BODY_SIZE};
+    proxy_connect_timeout 30s;
+    proxy_send_timeout    ${NGINX_PROXY_READ_TIMEOUT};
+    proxy_read_timeout    ${NGINX_PROXY_READ_TIMEOUT};
+
+    location / {
+        proxy_pass http://tolvex_admin;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $forwarded_proto;
+        proxy_set_header X-Forwarded-Host  $host;
+
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        "upgrade";
+    }
+}

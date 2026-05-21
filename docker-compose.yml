@@ -1,0 +1,163 @@
+name: tolvex
+
+services:
+  # ---------------------------------------------------------------------
+  # data-init — одноразовый init-контейнер.
+  # Создаёт ./data/api с правильным владельцем (UID 1654 — APP_UID из
+  # microsoft/dotnet/aspnet:10.0). Без этого Server.Api на первом старте
+  # упадёт: контейнер запускается под non-root и не может писать в
+  # /home/tolvex.server.api/Content (docker создаёт его от root).
+  # ---------------------------------------------------------------------
+  data-init:
+    image: alpine:3.20
+    container_name: tolvex-data-init
+    restart: "no"
+    volumes:
+      - ./data/api:/data/api
+    entrypoint: ["sh", "-c", "mkdir -p /data/api && chown -R 1654:1654 /data/api && echo '[data-init] ok'"]
+
+  postgres:
+    image: postgres:17
+    container_name: tolvex-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      PGDATA: "/var/lib/postgresql/data/pgdata"
+    expose:
+      - "5432"
+    volumes:
+      # На первом старте postgres сам выполнит файлы из /docker-entrypoint-initdb.d
+      # и создаст БД main/internal/jobs. На повторных запусках скрипт не трогается.
+      - ./postgres/init-databases.sql:/docker-entrypoint-initdb.d/init-databases.sql:ro
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - tolvex-network
+    logging:
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+  tolvex.server.api:
+    image: registry.itspecial-tech.ru/tolvex.server.api:${IMAGE_TAG:-latest}
+    container_name: tolvex-server-api
+    restart: unless-stopped
+    user: "${APP_UID}:${APP_UID}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      data-init:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
+      ASPNETCORE_HTTP_PORTS: "3000"
+      # Reverse proxy впереди — доверяем X-Forwarded-* от nginx.
+      ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
+      LICENSE_FILE: "/license/license.lic"
+      PostgreConfig__Host: "postgres"
+      PostgreConfig__Port: "5432"
+      PostgreConfig__Username: "${POSTGRES_USER}"
+      PostgreConfig__Password: "${POSTGRES_PASSWORD}"
+    expose:
+      - "3000"
+    volumes:
+      - ./license:/license:ro
+      - ./data/api:/home/tolvex.server.api
+    # bash /dev/tcp — без зависимостей от curl/wget в образе. Проверяет,
+    # что Kestrel слушает порт; не валидирует /health-эндпоинт строго,
+    # но достаточно для restart-политики.
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/3000'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    networks:
+      - tolvex-network
+    logging:
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+  tolvex.web.admin:
+    image: registry.itspecial-tech.ru/tolvex.web.admin:${IMAGE_TAG:-latest}
+    container_name: tolvex-web-admin
+    restart: unless-stopped
+    user: "${APP_UID}:${APP_UID}"
+    depends_on:
+      - tolvex.server.api
+    env_file:
+      - .env
+    environment:
+      ASPNETCORE_ENVIRONMENT: "Production"
+      ASPNETCORE_HTTP_PORTS: "8080"
+      ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
+      TolvexApi__BaseUrl: "http://tolvex.server.api:3000"
+    expose:
+      - "8080"
+    volumes:
+      - admin-data:/home/Tolvex
+      - admin-dpkeys:/home/app/.aspnet/DataProtection-Keys
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+    networks:
+      - tolvex-network
+    logging:
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+  # ---------------------------------------------------------------------
+  # nginx — reverse proxy (только HTTP).
+  # Маршрутизация по Host:
+  #   ${API_DOMAIN_NAME}   -> server.api
+  #   ${ADMIN_DOMAIN_NAME} -> web.admin
+  # TLS здесь НЕ терминируется; для HTTPS поставьте внешний прокси
+  # (см. README → раздел «TLS / HTTPS»).
+  # ---------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: tolvex-nginx
+    restart: unless-stopped
+    depends_on:
+      tolvex.server.api:
+        condition: service_started
+      tolvex.web.admin:
+        condition: service_started
+    environment:
+      API_DOMAIN_NAME: "${API_DOMAIN_NAME:-api.localhost}"
+      ADMIN_DOMAIN_NAME: "${ADMIN_DOMAIN_NAME:-admin.localhost}"
+      NGINX_CLIENT_MAX_BODY_SIZE: "${NGINX_CLIENT_MAX_BODY_SIZE:-100M}"
+      NGINX_PROXY_READ_TIMEOUT: "${NGINX_PROXY_READ_TIMEOUT:-300s}"
+    volumes:
+      - ./nginx/templates:/templates:ro
+      - ./nginx/entrypoint.sh:/entrypoint.sh:ro
+    ports:
+      - "80:80"
+    entrypoint: ["sh", "/entrypoint.sh"]
+    networks:
+      - tolvex-network
+    logging:
+      options:
+        max-size: "100m"
+        max-file: "5"
+
+networks:
+  tolvex-network:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  admin-data:
+  admin-dpkeys:
