@@ -21,6 +21,9 @@ nginx-прокси) из образов, опубликованных в `regist
    (`api.localhost` / `admin.localhost`).
 4. Если планируете выставлять сервис в интернет — внешний reverse-proxy
    с TLS (Caddy / nginx / CloudFlare / cloud LB). См. раздел «TLS / HTTPS».
+5. Образы собираются только под `linux/amd64`. На Apple Silicon (M1/M2/M3)
+   Docker Desktop запустит их через эмуляцию — работает, но медленнее;
+   нативных `arm64`-образов пока нет.
 
 ## Запуск
 
@@ -263,9 +266,14 @@ Selectel и др.) его можно использовать вместо local
 │   └── templates/
 │       └── default.conf.template     — единственный шаблон (HTTP only)
 ├── data/
-│   └── api/Content/                  — медиа-файлы (создаётся API на лету)
+│   ├── api/Content/                  — медиа-файлы (создаётся API на лету)
+│   └── licensing/                    — офлайн-кэш последней успешной проверки лицензии
 └── README.md
 ```
+
+`./data/licensing/` можно удалить в любой момент — это только офлайн-фолбэк
+на случай недоступности CLM-сервера, он восстановится сам при следующей
+успешной онлайн-проверке.
 
 Persistent-данные хранятся в docker volumes (`docker volume ls`):
 
@@ -417,12 +425,36 @@ nginx маршрутизирует по `Host`-заголовку. Провер�
 
 **API падает с `Permission denied` при записи в `/home/tolvex.server.api`.**
 Каталог `./data/api/` принадлежит root, а контейнер запускается под non-root
-(UID 1654). Обычно это решает сервис `data-init` на первом старте. Если он
-не сработал — выполните вручную:
+(UID 1654, `APP_UID` в `.env`, по умолчанию уже `1654`). Обычно это решает
+сервис `data-init` на первом старте. Если он не сработал — выполните вручную:
 ```bash
 sudo chown -R 1654:1654 data/
 docker compose up -d
 ```
+
+**В логах API `Cannot load library libgssapi_krb5.so.2`.**
+Безобидное предупреждение — опциональная Kerberos/GSSAPI-поддержка базового
+образа .NET, которую Tolvex не использует. Можно игнорировать.
+
+**Админка падает с 500: `Access to the path '/home/app/.aspnet/DataProtection-Keys' is denied`
+(или похожая ошибка про `/home/Tolvex`).**
+Именованные тома `admin-data`/`admin-dpkeys` создаются Docker'ом от root. На
+новых установках это чинит `data-init` сам — убедитесь, что вы обновили
+`docker-compose.yml` до версии, где `tolvex.web.admin` в `depends_on`
+дожидается `data-init`. Если тома были созданы ДО этого фикса (уже root) —
+разовая ручная правка:
+```bash
+docker compose stop tolvex.web.admin
+docker run --rm -v tolvex_admin-data:/d -v tolvex_admin-dpkeys:/k alpine chown -R 1654:1654 /d /k
+docker compose up -d
+```
+
+**API падает с `Permission denied` при записи в `/var/lib/tolvex` (кэш лицензии).**
+Та же причина, что и с `./data/api/` выше — `data-init` теперь заодно
+создаёт и chown'ит `./data/licensing/`. Если каталог уже существовал
+и принадлежит root — `sudo chown -R 1654:1654 data/licensing` и
+`docker compose up -d`. Это не критично: без доступного кэша приложение
+просто не сможет работать офлайн при недоступном CLM-сервере.
 
 **В API ошибка подключения к БД на старте.**
 Подождите 10–15 секунд после `up -d` — postgres инициализируется при первом

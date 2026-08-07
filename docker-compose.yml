@@ -3,10 +3,11 @@ name: tolvex
 services:
   # ---------------------------------------------------------------------
   # data-init — одноразовый init-контейнер.
-  # Создаёт ./data/api с правильным владельцем (UID 1654 — APP_UID из
-  # microsoft/dotnet/aspnet:10.0). Без этого Server.Api на первом старте
-  # упадёт: контейнер запускается под non-root и не может писать в
-  # /home/tolvex.server.api/Content (docker создаёт его от root).
+  # Создаёт ./data/api, ./data/licensing и именованные тома админки
+  # (admin-data, admin-dpkeys) с правильным владельцем (UID 1654 — APP_UID
+  # из microsoft/dotnet/aspnet:10.0). Без этого server.api/web.admin на
+  # первом старте упадут: контейнеры запускаются под non-root и не могут
+  # писать в директории, которые Docker создаёт от root.
   # ---------------------------------------------------------------------
   data-init:
     image: alpine:3.20
@@ -14,7 +15,10 @@ services:
     restart: "no"
     volumes:
       - ./data/api:/data/api
-    entrypoint: ["sh", "-c", "mkdir -p /data/api && chown -R 1654:1654 /data/api && echo '[data-init] ok'"]
+      - ./data/licensing:/data/licensing
+      - admin-data:/data/admin-data
+      - admin-dpkeys:/data/admin-dpkeys
+    entrypoint: ["sh", "-c", "mkdir -p /data/api /data/licensing /data/admin-data /data/admin-dpkeys && chown -R 1654:1654 /data/api /data/licensing /data/admin-data /data/admin-dpkeys && echo '[data-init] ok'"]
 
   postgres:
     image: postgres:17
@@ -47,7 +51,7 @@ services:
     image: registry.itspecial-tech.ru/tolvex.server.api:${IMAGE_TAG:-latest}
     container_name: tolvex-server-api
     restart: unless-stopped
-    user: "${APP_UID}:${APP_UID}"
+    user: "${APP_UID:-1654}:${APP_UID:-1654}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -60,7 +64,7 @@ services:
       ASPNETCORE_HTTP_PORTS: "3000"
       # Reverse proxy впереди — доверяем X-Forwarded-* от nginx.
       ASPNETCORE_FORWARDEDHEADERS_ENABLED: "true"
-      LICENSE_FILE: "/license/license.lic"
+      LICENSE_FILE: "${LICENSE_FILE:-/license/license.lic}"
       PostgreConfig__Host: "postgres"
       PostgreConfig__Port: "5432"
       PostgreConfig__Username: "${POSTGRES_USER}"
@@ -70,6 +74,7 @@ services:
     volumes:
       - ./license:/license:ro
       - ./data/api:/home/tolvex.server.api
+      - ./data/licensing:/var/lib/tolvex
     # bash /dev/tcp — без зависимостей от curl/wget в образе. Проверяет,
     # что Kestrel слушает порт; не валидирует /health-эндпоинт строго,
     # но достаточно для restart-политики.
@@ -90,9 +95,12 @@ services:
     image: registry.itspecial-tech.ru/tolvex.web.admin:${IMAGE_TAG:-latest}
     container_name: tolvex-web-admin
     restart: unless-stopped
-    user: "${APP_UID}:${APP_UID}"
+    user: "${APP_UID:-1654}:${APP_UID:-1654}"
     depends_on:
-      - tolvex.server.api
+      tolvex.server.api:
+        condition: service_started
+      data-init:
+        condition: service_completed_successfully
     env_file:
       - .env
     environment:
